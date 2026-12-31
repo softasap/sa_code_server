@@ -1,0 +1,9 @@
+---
+# Upgrade vs legacy: legacy edited the env/unit files without restarting
+# the service; both templates now notify this handler.
+- name: Restart code-server
+  ansible.builtin.systemd:
+    name: code-server
+    state: restarted
+    daemon_reload: true
+  become: true

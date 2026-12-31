@@ -1,77 +1,128 @@
 ---
-  - name: Code Server | Check if is present
-    command: "test -x {{ code_server_install_dir }}/code-server"
-    ignore_errors: yes
-    register: code_server_present
-    tags:
-      - codeserver
-      - skip_ansible_lint
+# Legacy flow (analyze + upgrade, nothing silently dropped):
+#   presence check -> install dir -> tarball download+extract -> systemd
+#   unit -> env file -> data dir -> enable+start.
+#
+# Upgrades vs legacy:
+#   - 2019 cdr/code-server 2.x line -> current coder/code-server 4.x
+#     standalone release (tarball bundles its own node; NO distro node/npm
+#     dependency — the legacy install was binary-only, kept binary-only).
+#   - 4.x ships the full tree (bin/code-server wrapper + lib/ + node), so
+#     the legacy --wildcards "*/code-server" binary-only extract is
+#     replaced by a full-tree unpack with --strip-components=1.
+#   - legacy "command: test -x" presence probe replaced by a stat probe
+#     with the same semantics (become'ed: /opt is root-owned; a
+#     non-becomed probe fails on re-runs after first setup).
+#   - get_url verifies the pinned sha256 before unpack (checksum policy).
+#   - unit/env changes now notify a restart handler (legacy edited the
+#     env file without restarting the service).
+- name: Code Server | Refuse unsupported platform (no musl build published)
+  # Evidence (checked live 2026-12-31): coder/code-server v4.151.0 release
+  # assets carry glibc tarballs (amd64/arm64) only — no musl artifact —
+  # and upstream routes Alpine users through npm-from-source (alpine-sdk
+  # + Node 24 toolchain, explicitly warned as an untested dependency
+  # tree). Debian-family and RedHat-family glibc systems are supported.
+  ansible.builtin.fail:
+    msg: >-
+      code-server publishes no musl build; on Alpine install via npm from
+      source per upstream docs (unsupported dependency tree). This role
+      supports glibc systems (Debian/Ubuntu/RedHat families).
+  when: ansible_os_family == 'Alpine'
 
-  - name: Code Server | Create installation dir
-    file:
-      path: "{{ code_server_install_dir }}"
-      state: directory
-    become: yes
-    when: code_server_present is failed
-    tags:
-      - codeserver
+- name: Code Server | Resolve release asset arch
+  ansible.builtin.set_fact:
+    __code_server_arch: "{{ 'amd64' if ansible_architecture == 'x86_64' else ('arm64' if ansible_architecture == 'aarch64' else ansible_architecture) }}"
+    __code_server_tarball: "/tmp/code-server-{{ code_server_version }}-linux.tar.gz"
 
-  - debug: msg="https://github.com/cdr/code-server/releases/download/{{ code_server_version }}/code-server{{ code_server_version }}-linux-x86_64.tar.gz"
-    when: code_server_present is failed
-    tags:
-      - codeserver
+- name: Code Server | Fail fast on architectures without a published tarball
+  ansible.builtin.fail:
+    msg: "no code-server {{ code_server_version }} tarball for {{ __code_server_arch }} (supported: amd64, arm64)"
+  when: __code_server_arch not in ['amd64', 'arm64']
 
-  - name: Code Server | Download code-server pre-compiled binary - be patient, around 50M+, few mins
-    unarchive:
-      src: "https://github.com/cdr/code-server/releases/download/{{ code_server_version }}/code-server{{ code_server_version }}-linux-x86_64.tar.gz"
-      dest: "{{ code_server_install_dir }}"
-      remote_src: yes
-      extra_opts:
-        - --strip-components=1
-        - --wildcards
-        - "*/code-server"
-    become: yes
-    when: code_server_present is failed
-    tags:
-      - codeserver
+- name: Code Server | Check if is present
+  # legacy presence gate, stat instead of command:test -x
+  ansible.builtin.stat:
+    path: "{{ code_server_install_dir }}/bin/code-server"
+  become: true
+  register: code_server_present
+  tags:
+    - codeserver
 
-  - name: Code Server | Template startup script
-    template:
-      src: code_server.systemd.j2
-      dest: "/etc/systemd/system/code-server.service"
-    become: yes
-    when: code_server_present is failed
-    tags:
-      - codeserver
+- name: Code Server | Install standalone release
+  when: not code_server_present.stat.exists
+  become: true
+  block:
+    - name: Code Server | Create installation dir
+      ansible.builtin.file:
+        path: "{{ code_server_install_dir }}"
+        state: directory
+        mode: "0755"
 
-  - name: Code Server | Service Env file
-    template:
-      src: env.j2
-      dest: "{{ code_server_install_dir }}/env"
-      owner: "{{ code_server_user }}"
-      group: root
-      mode: "u=r,g=rw,o="
-    become: yes
-    when: code_server_present is failed
-    tags:
-      - codeserver
+    - name: Code Server | Download code-server pre-compiled release - be patient, ~214M
+      ansible.builtin.get_url:
+        url: "https://github.com/coder/code-server/releases/download/v{{ code_server_version }}/code-server-{{ code_server_version }}-linux-{{ __code_server_arch }}.tar.gz"
+        dest: "{{ __code_server_tarball }}"
+        checksum: "sha256:{{ code_server_sha256_amd64 if __code_server_arch == 'amd64' else code_server_sha256_arm64 }}"
+        mode: "0644"
+        timeout: 600
+      retries: 3
+      delay: 10
+      register: code_server_download
+      until: code_server_download is not failed
 
-  - name: Code Server | Ensure data dir exists
-    file:
-      path: "{{ code_server_data_dir }}"
-      state: directory
-      owner: "{{ code_server_user }}"
-    become: yes
-    when: code_server_present is failed
-    tags:
-      - codeserver
+    - name: Code Server | Unpack release tree (4.x needs the full tree, not just the binary)
+      ansible.builtin.unarchive:
+        src: "{{ __code_server_tarball }}"
+        dest: "{{ code_server_install_dir }}"
+        remote_src: true
+        extra_opts:
+          - --strip-components=1
+        creates: "{{ code_server_install_dir }}/bin/code-server"
 
-  - name: Code Server | Enable code-server service
-    service:
-      name: code-server
-      enabled: yes
-      state: started
-    become: yes
-    when: docker_test is not defined and code_server_present is failed
-    tags:
-      - codeserver
+- name: Code Server | Template systemd unit
+  ansible.builtin.template:
+    src: code_server.systemd.j2
+    dest: /etc/systemd/system/code-server.service
+    mode: "0644"
+  become: true
+  notify: Restart code-server
+  tags:
+    - codeserver
+
+- name: Code Server | Service env file (carries the password - no_log)
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ code_server_install_dir }}/env"
+    owner: "{{ code_server_user }}"
+    group: root
+    mode: "0600"
+  become: true
+  no_log: true
+  notify: Restart code-server
+  tags:
+    - codeserver
+
+- name: Code Server | Ensure data dir exists
+  ansible.builtin.file:
+    path: "{{ code_server_data_dir }}"
+    state: directory
+    owner: "{{ code_server_user }}"
+    group: "{{ code_server_user }}"
+    mode: "0755"
+  become: true
+  tags:
+    - codeserver
+
+- name: Code Server | Enable code-server service
+  # legacy skipped service management under docker_test (old molecule
+  # docker containers had no systemd); the boilerplate docker scenario now
+  # runs REAL systemd (safe cgroup-v2 wrapper), so the service is managed
+  # everywhere.
+  ansible.builtin.systemd:
+    name: code-server
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  tags:
+    - codeserver

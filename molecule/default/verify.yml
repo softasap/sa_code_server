@@ -1,0 +1,239 @@
+---
+# Verify: layout + version + service asserts AND the GOLD acceptance —
+# code-server EXECUTES the web app end-to-end:
+#   1. `bin/code-server --version` == pinned release (exact first token)
+#   2. service active + enabled
+#   3. unauthenticated GET /login serves the login page ("code-server login")
+#   4. NEG auth: wrong password does NOT yield a session (login page
+#      re-renders, no 302, no session cookie)
+#   5. GOLD auth round-trip: correct password -> 302 + code-server-session
+#      cookie (argon2id) -> authenticated GET serves the workbench UI
+#      (vscode-workbench-* markers in the served HTML)
+#   6. restart survival: service restarted -> authenticated round-trip
+#      re-observed
+# A full browser session (editor keystrokes, terminal) is not
+# lab-provable over HTTP asserts — documented limit; the HTTP marker +
+# exact version + restart round-trip is the GOLD bar.
+#
+# become: true per boilerplate; absolute binary path (no sbin issues here,
+# but /opt/code_server is not on the vagrant user's default PATH either).
+- name: Verify code-server installation and GOLD web round-trip
+  hosts: all
+  gather_facts: true
+  become: true
+  # role defaults are not auto-loaded in the verify play — reuse the file
+  vars_files:
+    - ../../defaults/main.yml
+
+  vars:
+    __code_server_bin: "{{ code_server_install_dir }}/bin/code-server"
+    __code_server_url: "http://127.0.0.1:{{ code_server_port }}"
+    # test credential — MUST match the converge include_role var
+    # (test-only; the role default is the honest "change-me")
+    __gold_password: "molecule-gold-pass"
+
+  tasks:
+    - name: Verify | Resolve the service user
+      # this play runs with become: true, so ansible_user_id resolves to
+      # root — NOT the connection user the role configured (converge had
+      # no play-level become). Derive the effective service user from
+      # systemd so user-relative defaults (data dir) render correctly.
+      ansible.builtin.command: systemctl show code-server -p User --value
+      changed_when: false
+      register: code_server_svc_user_raw
+
+    - name: Verify | Pin code_server_user to the service user
+      ansible.builtin.set_fact:
+        code_server_user: "{{ code_server_svc_user_raw.stdout | trim }}"
+
+    - name: Verify | Stat the managed layout
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      register: code_server_layout
+      with_items:
+        - path: "{{ code_server_install_dir }}"
+        - path: "{{ __code_server_bin }}"
+        - path: /etc/systemd/system/code-server.service
+        - path: "{{ code_server_install_dir }}/env"
+        - path: "{{ code_server_data_dir }}"
+
+    - name: Verify | Assert layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item.path }} is missing"
+        success_msg: "{{ item.item.path }} ok"
+      with_items: "{{ code_server_layout.results }}"
+
+    - name: Verify | Stat env file ownership/mode (carries the password)
+      ansible.builtin.stat:
+        path: "{{ code_server_install_dir }}/env"
+      register: code_server_env_stat
+
+    - name: Verify | Assert env file is user-owned 0600
+      ansible.builtin.assert:
+        that:
+          - code_server_env_stat.stat.mode == '0600'
+          - code_server_env_stat.stat.pw_name == code_server_user
+        fail_msg: "env file perms wrong: mode {{ code_server_env_stat.stat.mode }} owner {{ code_server_env_stat.stat.pw_name }}"
+        success_msg: "env file is {{ code_server_user }}:0600"
+
+    - name: Verify | Installed code-server version
+      ansible.builtin.command: "{{ __code_server_bin }} --version"
+      changed_when: false
+      register: code_server_version_out
+
+    - name: Verify | Extract the version line
+      # root's first run may prepend an "info Wrote default config file"
+      # log line — the version is the first line starting with a digit
+      ansible.builtin.set_fact:
+        code_server_version_line: "{{ code_server_version_out.stdout_lines | select('match', '^[0-9]') | first }}"
+
+    - name: Verify | Assert installed version == pinned release
+      ansible.builtin.assert:
+        that:
+          - code_server_version_line.split(' ')[0] == code_server_version
+        fail_msg: "installed {{ code_server_version_line.split(' ')[0] }} != pinned {{ code_server_version }}"
+        success_msg: "observed {{ code_server_version_line | trim }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }})"
+
+    - name: Verify | Collect service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify | Assert code-server service active + enabled
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['code-server.service'].state == 'running'
+          - ansible_facts.services['code-server.service'].status == 'enabled'
+        fail_msg: "code-server service not running/enabled"
+        success_msg: "code-server service running + enabled"
+
+    # ---- HTTP: unauthenticated login page --------------------------------
+    - name: Verify | Unauthenticated GET serves the login page
+      ansible.builtin.uri:
+        url: "{{ __code_server_url }}/login"
+        return_content: true
+      register: gold_login_page
+      retries: 12
+      delay: 5
+      until: gold_login_page.status == 200
+
+    - name: Verify | Assert the login page marker
+      ansible.builtin.assert:
+        that:
+          - gold_login_page.content is contains('code-server login')
+        fail_msg: "GET /login did not serve the code-server login page"
+        success_msg: "login page served with the code-server marker"
+
+    # ---- NEG auth: wrong password must not mint a session -----------------
+    - name: Verify | NEG | Wrong password POST must NOT redirect to a session
+      ansible.builtin.uri:
+        url: "{{ __code_server_url }}/login"
+        method: POST
+        body: "password=definitely-not-the-password"
+        headers:
+          Content-Type: application/x-www-form-urlencoded
+        status_code: 200
+        follow_redirects: none
+        return_content: true
+      register: gold_neg_auth
+      # a correct password yields 302 + Set-Cookie; a wrong one re-renders
+      # the login page inline (200, no session cookie)
+
+    - name: Verify | NEG | Assert no session was minted
+      ansible.builtin.assert:
+        that:
+          - gold_neg_auth.status == 200
+          - gold_neg_auth.set_cookie is not defined
+          - gold_neg_auth.content is contains('code-server login')
+        fail_msg: "SECURITY: wrong password was accepted (status {{ gold_neg_auth.status }}, cookie {{ gold_neg_auth.set_cookie | default('none') }})"
+        success_msg: "wrong password refused: login page re-rendered, no session cookie"
+
+    # ---- GOLD: authenticated round-trip -----------------------------------
+    - name: Verify | GOLD | Login with the test password
+      ansible.builtin.uri:
+        url: "{{ __code_server_url }}/login"
+        method: POST
+        body: "password={{ __gold_password }}"
+        headers:
+          Content-Type: application/x-www-form-urlencoded
+        status_code: 302
+        follow_redirects: none
+      register: gold_auth_login
+      no_log: true
+
+    - name: Verify | GOLD | Assert the session cookie was minted
+      ansible.builtin.assert:
+        that:
+          - gold_auth_login.status == 302
+          - gold_auth_login.set_cookie is contains('code-server-session=')
+        fail_msg: "correct password did not mint a code-server-session cookie"
+        success_msg: "session cookie minted (argon2id)"
+
+    - name: Verify | GOLD | Authenticated GET serves the workbench UI
+      ansible.builtin.uri:
+        url: "{{ __code_server_url }}/"
+        headers:
+          Cookie: "{{ gold_auth_login.set_cookie.split(';')[0] }}"
+        return_content: true
+      register: gold_workbench
+      retries: 6
+      delay: 3
+      until:
+        - gold_workbench.status == 200
+        - gold_workbench.content is contains('vscode-workbench-auth-session')
+
+    - name: Verify | GOLD | Assert workbench markers in the served HTML
+      ansible.builtin.assert:
+        that:
+          - gold_workbench.content is contains('vscode-workbench-auth-session')
+          - gold_workbench.content is contains('vscode-workbench-web')
+        fail_msg: "authenticated GET did not serve the workbench UI"
+        success_msg: "workbench UI served (authenticated round-trip complete)"
+
+    # ---- restart survival --------------------------------------------------
+    - name: Verify | Restart the service
+      ansible.builtin.systemd:
+        name: code-server
+        state: restarted
+
+    - name: Verify | Wait for the port to come back
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ code_server_port }}"
+        delay: 2
+        timeout: 60
+
+    - name: Verify | Re-login after restart
+      ansible.builtin.uri:
+        url: "{{ __code_server_url }}/login"
+        method: POST
+        body: "password={{ __gold_password }}"
+        headers:
+          Content-Type: application/x-www-form-urlencoded
+        status_code: 302
+        follow_redirects: none
+      register: gold_relogin
+      retries: 6
+      delay: 3
+      until: gold_relogin.status == 302
+      no_log: true
+
+    - name: Verify | GOLD | Authenticated round-trip survives the restart
+      ansible.builtin.uri:
+        url: "{{ __code_server_url }}/"
+        headers:
+          Cookie: "{{ gold_relogin.set_cookie.split(';')[0] }}"
+        return_content: true
+      register: gold_after_restart
+      retries: 12
+      delay: 5
+      until:
+        - gold_after_restart.status == 200
+        - gold_after_restart.content is contains('vscode-workbench-auth-session')
+
+    - name: Verify | Assert the app survived the restart
+      ansible.builtin.assert:
+        that:
+          - gold_after_restart.content is contains('vscode-workbench-auth-session')
+        fail_msg: "workbench marker not re-observed after service restart"
+        success_msg: "RESTART SURVIVAL: workbench marker re-observed after restart"
