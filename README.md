@@ -1,7 +1,7 @@
 sa_code_server
 ==============
 
-[![Build Status](https://github.com/softasap/sa_code_server/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa_code_server/actions?query=workflow%3ACI)
+[![Build Status](https://github.com/softasap/sa_code_server/workflows/CI/badge.svg)](https://github.com/softasap/sa_code_server/actions?query=workflow%3ACI)
 
 Role installs [code-server](https://github.com/coder/code-server) — VS Code
 running in the browser, managed as a systemd service — on a development
