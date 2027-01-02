@@ -1,9 +1,42 @@
 ---
-code_server_version: "2.1692-vsc1.39.2"
-code_server_data_dir: "/home/{{ code_server_user }}/.local/share/code-server"
-code_server_work_dir: "/home/{{ code_server_user }}/"
-code_server_password: "q"
+# Legacy interface preserved verbatim (sa_code_server defaults).
+# Every legacy variable keeps its name and meaning; the pinned version
+# moved from the abandoned 2019-era cdr/code-server 2.x line to the
+# current coder/code-server 4.x standalone release.
+
+# Pinned code-server release (coder/code-server). Asset URLs use the
+# version WITHOUT the leading "v": releases/download/v{{ version }}/code-server-{{ version }}-linux-<arch>.tar.gz
+# When overriding the version you MUST also override the sha256 checksums
+# below (get_url refuses to install an artifact whose digest differs).
+code_server_version: "4.151.0"
+
+# sha256 of the standalone release tarballs (verified live at migration
+# time, 2026-12-31, coder/code-server v4.151.0 GitHub release assets).
+code_server_sha256_amd64: "91df6a8166151ff511b353a9e6b55eb07ac510c72f22d1ec2b6283e97a3bdd1a"
+code_server_sha256_arm64: "c63a93feaf4f902ca3af7a0ce784777d0a0abbcfcf29376a722406696b75b4ef"
+
+# Where the standalone release tree is unpacked (binary at
+# {{ code_server_install_dir }}/bin/code-server; 4.x needs the whole
+# tree, not just the binary — the legacy 2.x wildcard-extract no longer
+# applies).
+code_server_install_dir: /opt/code_server
+
+# Legacy data/work dirs kept verbatim, made root-safe: the legacy
+# "/home/<user>" prefix is wrong when the service user is root (docker /
+# root-managed boxes) — root's home is /root.
+code_server_data_dir: "{{ ('/root' if code_server_user == 'root' else '/home/' ~ code_server_user) }}/.local/share/code-server"
+code_server_work_dir: "{{ ('/root' if code_server_user == 'root' else '/home/' ~ code_server_user) }}/"
+
+# Web UI password. The legacy default was the literal "q"; it is now the
+# honest placeholder "change-me" — override it in your inventory. Every
+# task handling the password is no_log'ed, and the password lands only in
+# the root-owned env file read by the systemd unit (PASSWORD env var,
+# code-server --auth password).
+code_server_password: "change-me"
+
+# System user the service runs as (legacy semantics kept: the developer
+# user the playbook connects as).
 code_server_user: "{{ ansible_user_id }}"
+
 code_server_host: 0.0.0.0
 code_server_port: 8880
-code_server_install_dir: /opt/code_server
