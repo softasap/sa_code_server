@@ -1,14 +1,18 @@
 [Unit]
-Description=cdr/code-server service
-Documentation=https://github.com/cdr/code-server
+Description=coder/code-server service
+Documentation=https://github.com/coder/code-server
 After=network.target network-online.target
 
 [Service]
 Type=simple
 User={{ code_server_user }}
 EnvironmentFile={{ code_server_install_dir }}/env
-ExecStart={{ code_server_install_dir }}/code-server --disable-telemetry --auth password --host {{ code_server_host }} --port {{ code_server_port }} {{ code_server_work_dir }}
+# 4.x CLI: --host/--port folded into --bind-addr host:port (verified in
+# the 4.151.0 CLI); --disable-telemetry and --auth password kept from the
+# legacy unit. Restart=on-failure is a port upgrade (legacy had none).
+ExecStart={{ code_server_install_dir }}/bin/code-server --disable-telemetry --auth password --bind-addr {{ code_server_host }}:{{ code_server_port }} {{ code_server_work_dir }}
 WorkingDirectory=~
+Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target

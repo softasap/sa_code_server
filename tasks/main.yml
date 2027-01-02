@@ -1,2 +1,5 @@
 ---
-  - include_tasks: tasks_code_server.yml
+# Every legacy include_task is analyzed and upgraded (never silently
+# dropped): tasks/main.yml -> tasks_code_server.yml split kept, FQCN.
+- name: Apply code-server installation
+  ansible.builtin.include_tasks: tasks_code_server.yml

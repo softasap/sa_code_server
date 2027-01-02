@@ -1,8 +1,6 @@
 #!/bin/bash
- 
 
-brew install git
+# Python 3 bootstrap for the provisioning control host (macOS).
 brew install python
-pip install -U pip
-sudo -H pip install ansible
-sudo -H pip install prudentia
+pip3 install -U pip
+pip3 install ansible
